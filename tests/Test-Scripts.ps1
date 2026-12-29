@@ -466,6 +466,76 @@ Test-Case 'machine names, ports and account names' {
     Assert-Equal 'fe80::1' (Split-HostPort -Address '[fe80::1]:3389').Host 'IPv6 with port'
     Assert-Equal 'tester' (Get-UserLeaf -Name 'LAB-07\tester') 'HOST\user'
     Assert-Equal 'tester' (Get-UserLeaf -Name 'tester@lab.local') 'user@domain'
+    Assert-Equal 'tester@service' (Get-UserLeaf -Name 'LAB-07\tester@service') 'a qualified account can have a literal @ in its name'
+}
+
+Test-Case 'qualified literal @ accounts and reported UPNs select their own session' {
+    $literal = ConvertTo-SessionView -Raw (New-RawSession @{ SessionId = 21; UserName = 'tester@service'; DomainName = 'LAB-07' })
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($literal) -TargetUser 'LAB-07\tester@service'
+    Assert-Equal 'InUse' $result.Status 'literal @ account status'
+    Assert-Equal 21 $result.SessionId 'literal @ account session'
+    $upn = ConvertTo-SessionView -Raw (New-RawSession @{ SessionId = 22; UserName = 'tester@corp.example'; DomainName = 'AzureAD' })
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($upn) -TargetUser 'tester@corp.example'
+    Assert-Equal 22 $result.SessionId 'a UPN reported literally by Windows'
+}
+
+Test-Case 'an unmatched UPN cannot prove an occupied account free' {
+    $session = ConvertTo-SessionView -Raw (New-RawSession @{ UserName = 'flast'; DomainName = 'CORP' })
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($session) -TargetUser 'first.last@corp.example'
+    Assert-Equal 'Unknown' $result.Status 'the UPN can differ from the Windows logon name'
+    Assert-True ($null -eq $result.SessionId) 'an unresolved UPN must not target a session'
+    Assert-Equal 'Prompt' (Get-AutoAction -Result $result) 'an unresolved UPN must not connect automatically'
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @() -TargetUser 'first.last@corp.example'
+    Assert-Equal 'Free' $result.Status 'no occupied sessions is still free'
+}
+
+Test-Case 'missing domains cannot hide a possibly matching shared account' {
+    $unknownDomain = ConvertTo-SessionView -Raw (New-RawSession @{ SessionId = 23; UserName = 'tester'; DomainName = '' })
+    foreach ($sessions in @(@($unknownDomain), @($script:IdleUser, $unknownDomain))) {
+        $result = Resolve-HostStatus -ComputerName $lab -Sessions $sessions -TargetUser 'LAB-07\tester'
+        Assert-Equal 'Unknown' $result.Status 'a qualified account needs the reported domain'
+        Assert-True ($null -eq $result.SessionId) 'an unreadable domain must not choose a session'
+    }
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($script:IdleUser, $unknownDomain) -TargetUser 'tester'
+    Assert-Equal 'Unknown' $result.Status 'a bare exact name must not hide another possible identity'
+}
+
+Test-Case 'the most recent or undated disconnect controls automatic connections' {
+    $recent = ConvertTo-SessionView -Raw (New-RawSession @{
+        SessionId = 24; State = 4; UserName = 'Administrator'; DomainName = 'LAB-07'; DisconnectTime = (Get-FileTime 1)
+    })
+    $unknownAge = ConvertTo-SessionView -Raw (New-RawSession @{ SessionId = 25; State = 4; UserName = 'Administrator'; DomainName = 'LAB-07' })
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($script:Disconnected, $recent) -TargetUser 'Administrator'
+    Assert-Equal 24 $result.SessionId 'a recent disconnect cannot be hidden behind an older session'
+    Assert-Equal 'Prompt' (Get-AutoAction -Result $result -RecentDisconnectMinutes 15) 'the recent session requires a prompt'
+    $result = Resolve-HostStatus -ComputerName $lab -Sessions @($script:Disconnected, $unknownAge) -TargetUser 'Administrator'
+    Assert-Equal 25 $result.SessionId 'an unknown disconnect age requires caution'
+    Assert-Equal 'Prompt' (Get-AutoAction -Result $result -RecentDisconnectMinutes 15) 'an unknown age requires a prompt'
+    Assert-Equal 'Connect' (Get-AutoAction -Result $result -RecentDisconnectMinutes 0) 'an explicit zero threshold never asks about disconnect age'
+}
+
+Test-Case 'an empty native session list does not prove a machine free' {
+    $result = & {
+        . $enginePath
+        function Get-RawSessions {
+            param([string] $ComputerName, [System.Management.Automation.PSCredential] $Credential)
+            $null = $ComputerName, $Credential
+            return @()
+        }
+        Get-HostStatus -Target ([pscustomobject]@{ Name = 'LAB-07'; QueryHost = 'LAB-07'; TargetUser = 'tester' }) -Settings @{ SkipPortCheck = $true; CheckingAs = 'test' }
+    }
+    Assert-Equal 'Unknown' $result.Status 'empty raw data differs from an enumerated set of empty sessions'
+    Assert-Equal 'Prompt' (Get-AutoAction -Result $result) 'missing data never connects automatically'
+}
+
+Test-Case 'event log clients never cross qualified account domains' {
+    $session = ConvertTo-SessionView -Raw (New-RawSession @{ SessionId = 26; State = 4; UserName = 'tester'; DomainName = 'CORP'; LogonTime = (Get-FileTime 30) })
+    $wrong = [pscustomobject]@{ SessionId = 26; Time = $session.LogonTime.AddMinutes(29); User = 'OTHER\tester'; Address = '192.0.2.1' }
+    $right = [pscustomobject]@{ SessionId = 26; Time = $session.LogonTime.AddMinutes(28); User = 'CORP\tester'; Address = '192.0.2.2' }
+    Assert-True ($null -eq (Find-LastClient -Map @{ 26 = @($wrong) } -Session $session)) 'a reused session ID cannot match another domain'
+    Assert-Equal '192.0.2.2' (Find-LastClient -Map @{ 26 = @($wrong, $right) } -Session $session).Address 'the matching domain is selected'
+    $right.User = 'tester'
+    Assert-Equal '192.0.2.2' (Find-LastClient -Map @{ 26 = @($right) } -Session $session).Address 'older unqualified log records still work'
 }
 
 Test-Case 'mstsc gets IPv6 addresses in brackets' {
@@ -526,6 +596,97 @@ Test-Case '"Notify me" stops at once when the machine rejects the password' {
     } 3>$null 6>$null
     Assert-Equal 'Quit' $report.Outcome 'outcome'
     Assert-Equal 1 $report.Tries 'tries with the rejected password'
+}
+
+Test-Case 'notification approval rechecks availability before connecting' {
+    foreach ($changedStatus in 'Busy', 'Unknown', 'Free') {
+        $report = & {
+            . $enginePath
+            # Sound, machine checks and popup responses are all synthetic.
+            function Send-AvailabilitySound { }
+            $probe = @{ Waits = 0; Checks = 0; Popups = 0 }
+            $initial = New-HostResult -ComputerName $lab -TargetUser 'tester'
+            $initial.Status = 'Free'
+            $changed = New-HostResult -ComputerName $lab -TargetUser 'tester'
+            $changed.Status = $changedStatus
+            if ($changedStatus -eq 'Unknown') { $changed.ErrorCode = 1326 }
+            function Wait-OrQuit {
+                param([int] $Seconds)
+                $null = $Seconds
+                $probe.Waits++
+                return ($probe.Waits -gt 1)
+            }
+            function Get-HostStatus {
+                param($Target, $Settings)
+                $null = $Target, $Settings
+                $probe.Checks++
+                if ($probe.Checks -eq 1) { return $initial }
+                return $changed
+            }
+            function Show-Popup {
+                param($Text, $Title)
+                $null = $Text, $Title
+                $probe.Popups++
+                return 'Yes'
+            }
+            $outcome = Wait-UntilFree -Target ([pscustomobject]@{ Name = 'LAB-07'; QueryHost = 'LAB-07'; TargetUser = 'tester' }) -Settings @{ PollSeconds = 5 }
+            [pscustomobject]@{ Outcome = $outcome; Checks = $probe.Checks; Popups = $probe.Popups }
+        } 3>$null 6>$null
+        $expected = 'Stopped'
+        if ($changedStatus -eq 'Unknown') { $expected = 'Quit' }
+        elseif ($changedStatus -eq 'Free') { $expected = 'Connect' }
+        Assert-Equal $expected $report.Outcome ('approval with current status {0}' -f $changedStatus)
+        Assert-Equal 2 $report.Checks 'the popup approval triggers one fresh check'
+        Assert-Equal 1 $report.Popups 'only the first availability result opens a popup'
+    }
+}
+
+Test-Case 'a takeover approval applies to the same current session' {
+    foreach ($change in 'Replaced', 'Busy', 'Rejected', 'Same') {
+        $report = & {
+            . $enginePath
+            $probe = @{ Checks = 0; Choices = 0; Starts = 0 }
+            $originalSession = ConvertTo-SessionView -Raw (New-RawSession @{
+                SessionId = 27; UserName = 'tester'; DomainName = 'LAB-07'; LogonTime = (Get-FileTime 60)
+            })
+            $initial = Resolve-HostStatus -ComputerName $lab -Sessions @($originalSession) -TargetUser 'tester'
+            $replacement = ConvertTo-SessionView -Raw (New-RawSession @{
+                SessionId = 27; UserName = 'tester'; DomainName = 'LAB-07'; LogonTime = (Get-FileTime 1)
+            })
+            $changed = Resolve-HostStatus -ComputerName $lab -Sessions @($replacement) -TargetUser 'tester'
+            if ($change -eq 'Busy') { $changed.Status = 'Busy' }
+            elseif ($change -eq 'Rejected') { $changed.Status = 'Unknown'; $changed.ErrorCode = 1326; $changed.Session = $null }
+            elseif ($change -eq 'Same') { $changed = $initial }
+            function Get-HostStatus {
+                param($Target, $Settings)
+                $null = $Target, $Settings
+                $probe.Checks++
+                if ($probe.Checks -eq 1) { return $initial }
+                return $changed
+            }
+            function Show-HostStatus { param($Result) $null = $Result }
+            function Read-Choice {
+                param($Option, $Default)
+                $null = $Option, $Default
+                $probe.Choices++
+                if ($probe.Choices -eq 1) { return 'Ask' }
+                return 'Quit'
+            }
+            function Invoke-AskTakeover { param($Target, $Result, $Settings) $null = $Target, $Result, $Settings; return 'Yes' }
+            function Start-Rdp { param($Target, $ExtraArgument) $null = $Target, $ExtraArgument; $probe.Starts++ }
+            $outcome = Invoke-HostFlow -Target ([pscustomobject]@{ Name = 'LAB-07'; QueryHost = 'LAB-07'; TargetUser = 'tester'; Gateway = '' }) -Settings @{ CheckingAs = 'test'; RecentDisconnectMinutes = 15; MstscArgument = @() }
+            [pscustomobject]@{ Outcome = $outcome; Checks = $probe.Checks; Starts = $probe.Starts }
+        } 3>$null 6>$null
+        if ($change -eq 'Same') {
+            Assert-Equal 'Connected' $report.Outcome 'a current approval can connect'
+            Assert-Equal 1 $report.Starts 'one approved launch'
+        }
+        else {
+            Assert-Equal 'Quit' $report.Outcome ('a {0} session needs another decision' -f $change)
+            Assert-Equal 0 $report.Starts 'stale approval must not launch Remote Desktop'
+            if ($change -eq 'Rejected') { Assert-Equal 2 $report.Checks 'the rejected password is not retried' }
+        }
+    }
 }
 
 Test-Case 'a bare account name means a local account on the target' {

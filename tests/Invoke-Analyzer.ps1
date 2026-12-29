@@ -18,12 +18,16 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $settings = Join-Path $PSScriptRoot 'PSScriptAnalyzerSettings.psd1'
 
-if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
-    Write-Host 'Installing PSScriptAnalyzer for the current user'
-    Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-    Install-Module -Name PSScriptAnalyzer -Scope CurrentUser
+function Initialize-ScriptAnalyzer {
+    if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+        Write-Host 'Installing PSScriptAnalyzer for the current user'
+        # Accept this installation without changing the repository's trust policy
+        # for every later PowerShell session on the same computer.
+        Install-Module -Name PSScriptAnalyzer -Repository PSGallery -Scope CurrentUser -Force -ErrorAction Stop
+    }
+    Import-Module -Name PSScriptAnalyzer -ErrorAction Stop
 }
-Import-Module -Name PSScriptAnalyzer
+Initialize-ScriptAnalyzer
 Write-Host ('PSScriptAnalyzer {0} on PowerShell {1}' -f (Get-Module -Name PSScriptAnalyzer).Version, $PSVersionTable.PSVersion)
 
 # Screenshots and logs of earlier runs live in out\; they hold no scripts of ours.
