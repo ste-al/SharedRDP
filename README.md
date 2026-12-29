@@ -62,10 +62,9 @@ does. As an administrator on each shared machine:
 
 - **TCP 445** has to be reachable from the people who check: the firewall rule
   *File and Printer Sharing (SMB-In)*.
-- **Permission:** checking as the shared account itself always works, because
-  you then look at that account's own session. To see the sessions of other
-  accounts, the checking account needs the *Query Information* permission on
-  the RDP listener; members of Remote Desktop Users have it.
+- **Permissions** depend on the target machine's policy. Try checking as the
+  shared account itself. To see other accounts' sessions, the checking account
+  needs *Query Information* permission on the RDP listener.
 - **Optional**, for *Look up their last client in the event log*: the
   *Remote Event Log Management* firewall rules, and an administrator account
   (or a member of Event Log Readers) on that machine.
@@ -74,17 +73,17 @@ does. As an administrator on each shared machine:
 
 | Status | Meaning | If you connect now |
 |---|---|---|
-| Free | That account has no session (or nobody is signed in) | A new session starts; nobody is disconnected |
+| Free | No session was found for that account | A new session starts. Check the notes if another account is connected. |
 | Disconnected | Nobody is watching; the apps are still running | You pick up that desktop where it was left |
 | Locked | Someone is connected, with the screen locked | Their window is cut off; their apps keep running |
 | Idle | Connected and unlocked, but no input for 5 minutes or more | They are cut off; better ask first |
 | In use | Keyboard or mouse input within the last 5 minutes | They are cut off without warning |
 | Busy | A process you named, such as a test runner, is running there | It may break |
 | Signing in | Someone is at the sign-in screen, or the session is changing state (`CONNECTING` on the command line) | Wait a few seconds and check again |
-| Unknown | The check failed | Nothing is known; the reason and the fix are shown |
+| Unknown | The check failed, returned no records, or could not identify the account reliably | Review the explanation before choosing whether to connect |
 
-Every answer also lists everyone else who is signed in, and the sessions with
-nobody in them.
+When Windows supplies session data, you can also see other signed-in accounts
+and sessions with nobody in them.
 
 ### Sessions with nobody in them
 
@@ -107,14 +106,17 @@ None of them block a connection. The dashboard lists them under *Not people*.
 Type the machine (name or IP address, optionally with `:port`), the account and
 its password, then press **Check now** (or Enter, or F5). Leave the account
 empty to check as yourself; then every session on the machine counts, and the
-busiest one decides.
+busiest one decides. For IPv6, enter `2001:db8::7` or `[2001:db8::7]:3390`.
+Ports must be between 1 and 65535.
 
 - **Connect** opens Remote Desktop with the machine and the account filled in,
   using your own defaults from `Documents\Default.rdp`. Saved passwords in
-  those defaults are discarded. When that would cut someone off, it asks
-  you first.
+  those defaults are discarded. It asks for confirmation if the latest check
+  shows a risk of interrupting someone or the status is **Unknown**.
 - **Ask to take over** shows a Yes/No box in their session. If they click Yes,
-  Remote Desktop opens for you. It waits 60 seconds for an answer.
+  Remote Desktop opens for you if the same machine, account and session are
+  still selected. Otherwise a notification names the original machine and
+  lets you decide whether to connect. The request times out after 60 seconds.
 - **Watch (view only)** opens a view-only copy of their screen
   (`mstsc /shadow`). It needs administrator rights there, and by default the
   other person is asked first.
@@ -128,8 +130,10 @@ busiest one decides.
 - **Show the step-by-step log** has every step of every check, with buttons to
   copy it or save it to a file.
 
-The password is kept in memory until the window closes and is never written to
-disk. When the machine rejects it, the dashboard forgets it and stops checking
+Changing the machine or account clears the password box and disables actions
+for the old result until the selection matches again. Each machine and
+account has its own remembered password, held in memory until the window
+closes. When the machine rejects it, the dashboard forgets it and stops checking
 that machine on its own (*Re-check* and *Tell me when it's free*) until you
 type it again: wrong passwords tried every 30 seconds would soon lock the
 account out. The machine and account names of recent checks are saved in
@@ -138,7 +142,9 @@ click, or with the arrow keys and Enter. A bare account name such as
 `Administrator` means a local account on that machine, shown as
 `MACHINE\Administrator`. When Windows reports different accounts with the same
 user name, use `DOMAIN\user` to choose one explicitly; an ambiguous account
-is reported as **Unknown**.
+is reported as **Unknown**. If your email-style sign-in and Windows account
+name differ, use the `DOMAIN\user` name Windows reports. SharedRDP does
+not query a directory to translate between them.
 
 Options, for a shortcut or the console:
 
@@ -162,27 +168,28 @@ Options, for a shortcut or the console:
 .\Connect-SharedRdp.ps1 192.168.222.90 -StatusOnly -Verbose -LogPath .\rdp-check.log
 ```
 
-If the machine is free, or disconnected for longer than 15 minutes, Remote
-Desktop starts right away. Otherwise you choose: connect anyway, ask them, watch,
-get notified when it is free, refresh, or quit. With several machines you get a
-table and pick one; Enter takes the suggested free machine. *Notify me* stops
-as soon as the machine rejects the `-Credential` password, so that it cannot
-lock the account out.
+Remote Desktop starts right away if the account is free or all its sessions
+have been disconnected for at least 15 minutes. A recent or unknown disconnect
+time prompts you first. You can connect anyway, ask, watch, get notified,
+refresh or quit. With several machines, press Enter to take the suggested
+machine. The command line rechecks after a Yes to *Ask* or *Notify me* in case
+the session changed while the prompt was open. *Notify me* stops as soon as
+the machine rejects the `-Credential` password.
 
 | Parameter | Meaning |
 |---|---|
 | `-ComputerName` | One or more machines, as `host` or `host:port`. |
-| `-RdpFile` | An .rdp file to connect with. Its `full address` is used when `-ComputerName` is left out, and its `username` names the shared account. |
+| `-RdpFile` | Uses the file's `full address` and optional `server port` unless you supply `-ComputerName`. A port in the address takes precedence. The file's `username` and optional `domain` identify the account. |
 | `-UserName` | The shared account, for example `LAB-07\tester`. Only its session counts as the one you would take over. Defaults to the .rdp file's user name, then to `-Credential`'s. |
 | `-Credential` | Account used for the check only, not for signing in to Remote Desktop. A bare user name means a local account on the target. |
 | `-StatusOnly` | Only report: outputs one object per machine for scripts, chat bots or `ConvertTo-Json`. Nothing is started. |
 | `-IdleMinutes` | No input for this long turns *In use* into *Idle*. Default 5. |
-| `-RecentDisconnectMinutes` | A session disconnected more recently than this asks before connecting, because its owner may be coming back. 0 never asks. Default 15. |
+| `-RecentDisconnectMinutes` | Prompt for recent or undated disconnects. The default is 15 minutes. Set to 0 to skip the prompt for disconnected sessions. |
 | `-BusyProcess` | Process names that mean automation is running; wildcards allowed, `.exe` optional. |
 | `-AskTimeoutSeconds` | How long *Ask them* waits for an answer. Default 60. |
 | `-PollSeconds` | How often *Notify me* checks again. Default 30. |
 | `-NoConsentPrompt` | *Watch* without asking the other person, if Group Policy allows it. |
-| `-MstscArgument` | Extra `mstsc.exe` arguments, for example `/f` or `/multimon`. |
+| `-MstscArgument` | Extra client options such as `/f` or `/multimon`. Use the dedicated parameters for the destination and file. Session-control switches are rejected. |
 | `-SkipPortCheck` | Skip the quick test of TCP 445 and 135 before each check. |
 | `-LogPath` | Also append every log line to this file, with timestamps. |
 
@@ -223,9 +230,15 @@ Through an RD Gateway the check cannot reach the machine.
 - **The event log lookup** reads sign-in, disconnect and reconnect events (21,
   24, 25) from `Microsoft-Windows-TerminalServices-LocalSessionManager/Operational`.
 
-When an account needs to be filled in, the command line and dashboard use
-a unique temporary `.rdp` file containing the chosen machine and account,
-without a password. The dashboard removes its file after that Remote Desktop
+An explicit `.rdp` file that still matches the checked machine and account
+opens unchanged. Conflicting duplicate settings for the address, account,
+port or gateway stop the launch. To change the destination or account, use
+an unsigned template. SharedRDP refuses to rewrite a signed file.
+
+When generating a connection file, both interfaces use a unique temporary
+copy with the selected machine and account. They preserve display and device
+preferences and strip saved passwords. The original stays untouched. A failed
+launch removes the copy. The dashboard removes its file after that Remote Desktop
 process exits. A file can remain in `%TEMP%\SharedRdp` when the command line
 finishes or the dashboard closes while Remote Desktop is still running.
 
@@ -244,10 +257,10 @@ GitHub-hosted Windows runner:
   background check of the runner.
 - `Test-EngineRegression.ps1`, `Test-DashboardRegression.ps1`, and
   `Test-CiSafety.ps1`: session identity and account selection, failed busy
-  checks, safe RDP settings, background credential changes, queued checks,
-  and temporary account cleanup. These tests use synthetic data and mocks;
-  they do not open Remote Desktop or change Windows accounts. They run in
-  both PowerShell versions.
+  checks, RDP file handling, delayed takeover replies, password changes,
+  queued checks, command output and CI cleanup. These tests use synthetic
+  data and mocks in both PowerShell versions. They do not open Remote Desktop
+  or change Windows accounts.
 - `Invoke-Analyzer.ps1`: PSScriptAnalyzer with every rule except the few that
   `PSScriptAnalyzerSettings.psd1` leaves out, each with its reason; errors and
   warnings fail the run.
@@ -269,8 +282,11 @@ powershell.exe -ExecutionPolicy Bypass -File .\tests\Test-DashboardRegression.ps
 powershell.exe -ExecutionPolicy Bypass -File .\tests\Test-CiSafety.ps1
 ```
 
-`Test-CommandLine.ps1 -CiSetup` changes the machine (it sets `AllowRemoteRPC`
-and creates a temporary account), so it is meant for throw-away CI machines.
+Use `Test-CommandLine.ps1 -CiSetup` only on disposable CI machines. It
+temporarily enables `AllowRemoteRPC` and creates a test account. Cleanup
+removes the account and restores the original registry setting, including
+its absence. Setup and cleanup errors fail the run. Network reachability
+problems are reported as warnings.
 
 ## License
 

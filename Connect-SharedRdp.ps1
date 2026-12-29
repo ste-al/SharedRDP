@@ -36,13 +36,16 @@
       Refresh, Quit
 
 .PARAMETER ComputerName
-    One or more machines, as host or host:port. With several, you get a table
-    and pick one; Enter takes the suggested free machine.
+    One or more machines, as host or host:port. IPv6 literals take brackets
+    with a port, for example [2001:db8::7]:3390. With several machines you
+    get a table and can press Enter to take the suggested machine.
 
 .PARAMETER RdpFile
     An .rdp file to connect with. Its "full address" is used when -ComputerName
     is omitted, and its "username" tells the script which account is shared.
-    Together with -ComputerName it acts as a template (the host is set with /v:).
+    When the machine or account changes, a temporary copy uses the new target
+    and excludes saved passwords. The original file is left intact. A signed
+    file can only be used unchanged.
 
 .PARAMETER UserName
     The shared account, for example LAB-07\tester. Only that account's session
@@ -65,8 +68,8 @@
     No input for this long turns IN USE into IDLE. Default 5.
 
 .PARAMETER RecentDisconnectMinutes
-    A session disconnected more recently than this asks before connecting,
-    because its owner may be coming back. 0 never asks. Default 15.
+    Ask before connecting if any matching disconnect is more recent than
+    this or has no timestamp. Set to 0 to skip this prompt. Default 15.
 
 .PARAMETER BusyProcess
     Process names that mean "automation is running" (wildcards allowed, .exe
@@ -82,7 +85,8 @@
     "Watch" without asking the other person; works only if Group Policy allows it.
 
 .PARAMETER MstscArgument
-    Extra mstsc.exe arguments, for example '/f' or '/multimon'.
+    Extra mstsc.exe options, for example '/f' or '/multimon'. Set the destination
+    with -ComputerName or -RdpFile. Session-control options are not accepted here.
 
 .PARAMETER SkipPortCheck
     Skip the quick TCP 445/135 reachability test that runs before each check.
@@ -175,7 +179,7 @@ param(
     [string] $LogPath
 )
 
-$script:ScriptVersion = '1.6'
+$script:ScriptVersion = '1.7'
 
 #region Native layer (Remote Desktop Services API)
 
@@ -797,32 +801,55 @@ function ConvertTo-TargetCredential {
 function Get-UserLeaf {
     param([string] $Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
-    $leaf = ($Name.Trim() -split '\\')[-1]
-    return ($leaf -split '@')[0]
+    $trimmed = $Name.Trim()
+    # In DOMAIN\name the backslash already identifies the account part; an @
+    # there is a literal character, not the separator of a UPN suffix.
+    if ($trimmed.Contains('\')) { return ($trimmed -split '\\')[-1] }
+    return ($trimmed -split '@')[0]
 }
 
 function Split-HostPort {
     param([string] $Address)
-    $a = $Address.Trim()
-    if ($a -match '^\[(?<h>[^\]]+)\](:(?<p>\d+))?$') {
-        return [pscustomobject]@{ Host = $Matches['h']; Port = $Matches['p'] }
+    # Validate before passing a name to either the session API or mstsc.
+    # An unbracketed IPv6 literal is always the whole host, never host:port.
+    $a = ([string] $Address).Trim()
+    $port = $null
+    $name = $a
+    $invalid = 'Enter a machine name or IP address, optionally followed by :port. Use [IPv6]:port for IPv6 with a port.'
+    if (-not $a -or $Address -match '[\x00-\x1F\x7F]' -or $a -match '[\s"\\/,;]') { throw $invalid }
+    if ($a -match '^\[(?<h>[^\]]+)\](?::(?<p>[0-9]+))?$') {
+        $name = $Matches['h']
+        $port = $Matches['p']
+        if (-not $name.Contains(':')) { throw $invalid }
     }
-    if ($a -match '^(?<h>[^:]+):(?<p>\d+)$') {
-        return [pscustomobject]@{ Host = $Matches['h']; Port = $Matches['p'] }
+    elseif ($a -match '^(?<h>[^:]+):(?<p>[0-9]+)$') {
+        $name = $Matches['h']
+        $port = $Matches['p']
     }
-    return [pscustomobject]@{ Host = $a; Port = $null }
+    if ($name.Contains(':')) {
+        $ip = $null
+        if ($name -notmatch '^[0-9a-f:.]+(?:%[0-9]+)?$' -or
+            -not [System.Net.IPAddress]::TryParse($name, [ref] $ip) -or
+            $ip.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { throw $invalid }
+    }
+    elseif ($name -ne '.' -and $name -notmatch '^[\p{L}\p{M}0-9_-]+(?:\.[\p{L}\p{M}0-9_-]+)*\.?$') { throw $invalid }
+    if ($null -ne $port) {
+        $number = 0
+        if (-not [int]::TryParse($port, [ref] $number) -or $number -lt 1 -or $number -gt 65535) {
+            throw 'The Remote Desktop port must be between 1 and 65535.'
+        }
+    }
+    return [pscustomobject]@{ Host = $name; Port = $port }
 }
 
 function Format-MstscHost {
     # mstsc reads /v:host:port, so a bare IPv6 address goes in brackets.
     param([string] $Address)
-    $a = ([string] $Address).Trim()
-    $ip = $null
-    if ($a.Contains(':') -and -not $a.StartsWith('[') -and [System.Net.IPAddress]::TryParse($a, [ref] $ip) -and
-        $ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
-        return ('[{0}]' -f $a)
-    }
-    return $a
+    $split = Split-HostPort -Address $Address
+    $name = $split.Host
+    if ($name.Contains(':')) { $name = '[{0}]' -f $name }
+    if ($split.Port) { return ('{0}:{1}' -f $name, $split.Port) }
+    return $name
 }
 
 function Test-SignInRejected {
@@ -1254,10 +1281,12 @@ function Resolve-HostStatus {
     if ($leaf) {
         $mine = @($withUser | Where-Object { $_.UserName -eq $leaf })
         $qualified = $TargetUser.Trim()
-        $exact = @($mine | Where-Object { $_.User -eq $qualified })
+        $exact = @($withUser | Where-Object { $_.User -eq $qualified -or $_.UserName -eq $qualified })
         $uncertainQualifier = $false
         if ($qualified -match '^(?<d>[^\\]+)\\(?<u>.+)$') {
             $domain = $Matches['d']
+            $unqualified = @($mine | Where-Object { $_.User -notmatch '^[^\\]+\\.+$' })
+            if ($unqualified.Count -gt 0) { $uncertainQualifier = $true }
             $hostName = (Split-HostPort -Address $ComputerName).Host
             $localAlias = ($domain -eq '.' -or $domain -eq $hostName)
             if (Test-IsLocalName -Name $hostName) { $hostName = [Environment]::MachineName }
@@ -1273,14 +1302,23 @@ function Resolve-HostStatus {
             elseif ($exact.Count -gt 0) { $mine = $exact }
             elseif (-not $localAlias -and $mine.Count -gt 0) { $uncertainQualifier = $true }
         }
-        elseif ($exact.Count -gt 0) { $mine = $exact }
+        elseif ($qualified.Contains('@') -and $exact.Count -gt 0) { $mine = $exact }
+        elseif ($qualified.Contains('@') -and $mine.Count -eq 0 -and $withUser.Count -gt 0) {
+            # A UPN's name before @ need not equal the account's Windows logon
+            # name. A different reported name cannot prove this account free.
+            $result.Sessions = $withUser
+            $result.Detail = 'the shared UPN does not match the account names reported by Windows'
+            $result.Error = 'Windows reports signed-in accounts as {0}. The UPN {1} may use a different Windows logon name; use the DOMAIN\user name reported by Windows to check that account.' -f (($withUser | ForEach-Object { $_.User } | Select-Object -Unique) -join ', '), $qualified
+            return $result
+        }
         $others = @($withUser | Where-Object { $mine -notcontains $_ })
         $identities = @($mine | ForEach-Object { $_.User } | Select-Object -Unique)
         if ($identities.Count -gt 1 -or $uncertainQualifier) {
             $result.Sessions = $withUser
             $result.OtherSessions = $others
             $result.Detail = 'the shared account could not be matched to one identity'
-            $result.Error = 'Windows reports {0} as {1}. Use the DOMAIN\user name shown by Windows to choose the account before asking or watching a session.' -f $leaf, ($identities -join ', ')
+            $reported = @($withUser | Where-Object { $_.UserName -eq $leaf } | ForEach-Object { $_.User } | Select-Object -Unique)
+            $result.Error = 'Windows reports {0} as {1}. Use the DOMAIN\user name shown by Windows to choose the account before asking or watching a session.' -f $leaf, ($reported -join ', ')
             return $result
         }
     }
@@ -1300,6 +1338,14 @@ function Resolve-HostStatus {
         return $result
     }
     $pick = @($mine | Sort-Object -Property Rank -Descending)[0]
+    if ($pick.Status -eq 'Disconnected') {
+        # Windows can keep several disconnected sessions for one account. A
+        # recent (or undated) one must not be hidden by an older session that
+        # happened to be enumerated first and would allow an automatic launch.
+        $pick = @($mine | Where-Object { $_.Status -eq 'Disconnected' } | Sort-Object -Property @{
+            Expression = { if ($null -eq $_.DisconnectedFor) { [double]::NegativeInfinity } else { $_.DisconnectedFor.TotalSeconds } }
+        })[0]
+    }
     $result.Status = $pick.Status
     $result.Detail = $pick.Detail
     $result.Session = $pick
@@ -1425,6 +1471,14 @@ function Get-HostStatus {
         return $result
     }
     Write-CheckLog -Message ('{0}: {1} sessions in {2} ms' -f $Target.QueryHost, $raw.Count, $watch.ElapsedMilliseconds)
+    if (@($raw | Where-Object { $null -ne $_ }).Count -eq 0) {
+        $text = 'Windows returned no session records. It did not confirm that nobody is signed in; this account may not be allowed to see the sessions.'
+        $result = New-UnknownResult -Target $Target -Reason 'no session data returned' -Text $text
+        $result.CheckedAs = [string] $Settings.CheckingAs
+        $result.DurationMs = $total.ElapsedMilliseconds
+        Write-CheckLog -Message ('{0}: UNKNOWN - {1}' -f $Target.Name, $text)
+        return $result
+    }
     foreach ($r in $raw) {
         if ($null -eq $r) { continue }
         $who = '(nobody: {0})' -f (Get-SystemSessionMeaning -Name $r.WinStationName -State $r.State)
@@ -1597,9 +1651,14 @@ function Find-LastClient {
     if ($null -eq $Map -or $null -eq $Session) { return $null }
     $key = [int] $Session.SessionId
     if (-not $Map.ContainsKey($key)) { return $null }
-    $leaf = Get-UserLeaf -Name $Session.User
+    $identity = ([string] $Session.User).Trim()
+    $leaf = Get-UserLeaf -Name $identity
     foreach ($entry in $Map[$key]) {
         if ($null -ne $Session.LogonTime -and $entry.Time -lt $Session.LogonTime.AddMinutes(-2)) { continue }
+        # A session ID can be reused by an identically named account in another
+        # domain. Qualified identities from both sources must agree in full.
+        $eventUser = ([string] $entry.User).Trim()
+        if ($identity -match '[\\@]' -and $eventUser -match '[\\@]' -and $eventUser -ne $identity) { continue }
         if ($leaf -and $entry.User -and (Get-UserLeaf -Name $entry.User) -ne $leaf) { continue }
         return $entry
     }
@@ -1657,6 +1716,7 @@ function Get-AutoAction {
     param([Parameter(Mandatory = $true)] $Result, [int] $RecentDisconnectMinutes = 15)
     if ($Result.Status -eq 'Free') { return 'Connect' }
     if ($Result.Status -eq 'Disconnected') {
+        if ($RecentDisconnectMinutes -eq 0) { return 'Connect' }
         $s = $Result.Session
         if ($null -ne $s -and $null -ne $s.DisconnectedFor -and $s.DisconnectedFor.TotalMinutes -ge $RecentDisconnectMinutes) { return 'Connect' }
     }
@@ -1750,72 +1810,97 @@ function Get-RdpConnectionLines {
     # Copy display/device preferences, but never a saved password or an old
     # target identity. A value must fit on one RDP settings line.
     param($Request, [string[]] $TemplateLines = @())
-    if ([string]::IsNullOrWhiteSpace($Request.Host) -or $Request.Host -match '[\x00-\x20\x7F"]') {
-        throw 'The machine must be a name or IP address without spaces, quotes or control characters.'
+    $hostAddress = Format-MstscHost -Address $Request.Host
+    $account = [string] $Request.Account
+    if ($account -match '[\x00-\x1F\x7F]') { throw 'The account cannot contain control characters.' }
+    if ($account -and ($account -notmatch '[\\@]' -or $account.StartsWith('.\'))) {
+        $hostName = (Split-HostPort -Address $hostAddress).Host
+        if (Test-IsLocalName -Name $hostName) { $hostName = [Environment]::MachineName }
+        $account = '{0}\{1}' -f (Get-NetbiosGuess -ComputerName $hostName), ($account -replace '^\.\\', '')
     }
-    if ($Request.Account -match '[\x00-\x1F\x7F]') { throw 'The account cannot contain control characters.' }
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($line in $TemplateLines) {
-        if (-not $line -or $line -match '^\s*(full address|alternate full address|username|domain|password(?: 51)?)\s*:') { continue }
+        if ($line -match '^\s*(signature|signscope)\s*:') {
+            throw 'Cannot change a signed RDP file. Use the original target and account or an unsigned template.'
+        }
+        if (-not $line -or $line -match '^\s*(full address|alternate full address|server port|username|domain|password(?:\s+51)?)\s*:') { continue }
         $lines.Add($line)
     }
-    $lines.Add(('full address:s:{0}' -f (Format-MstscHost -Address $Request.Host)))
-    if ($Request.Account) { $lines.Add(('username:s:{0}' -f $Request.Account)) }
+    $lines.Add(('full address:s:{0}' -f $hostAddress))
+    if ($account) { $lines.Add(('username:s:{0}' -f $account)) }
     return $lines.ToArray()
+}
+
+function Get-DefaultRdpPath {
+    $documents = [Environment]::GetFolderPath('MyDocuments')
+    if ($documents) {
+        $defaultPath = Join-Path $documents 'Default.rdp'
+        if (Test-Path -LiteralPath $defaultPath -PathType Leaf) { return $defaultPath }
+    }
+}
+
+function New-RdpConnectionFile {
+    # Both interfaces use the same preferences and identity rules. Each client
+    # opens its file asynchronously, so it needs a path of its own.
+    param([Parameter(Mandatory = $true)] $Request, [string] $TemplatePath)
+    if (-not $TemplatePath) { $TemplatePath = Get-DefaultRdpPath }
+    $templateLines = @()
+    if ($TemplatePath) { $templateLines = @(Get-Content -LiteralPath $TemplatePath -ErrorAction Stop) }
+    $lines = @(Get-RdpConnectionLines -Request $Request -TemplateLines $templateLines)
+    $folder = Join-Path ([System.IO.Path]::GetTempPath()) 'SharedRdp'
+    $null = [System.IO.Directory]::CreateDirectory($folder)
+    $file = Join-Path $folder ('{0}.rdp' -f [guid]::NewGuid().ToString('N'))
+    try { Set-Content -LiteralPath $file -Value $lines -Encoding Unicode -ErrorAction Stop }
+    catch {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    return $file
 }
 
 function Start-Rdp {
     param([Parameter(Mandatory = $true)] $Target, [string[]] $ExtraArgument = @())
+    $address = Format-MstscHost -Address $Target.Name
+    foreach ($option in @($ExtraArgument -split '\s+')) {
+        if (-not $option) { continue }
+        if ($option -notmatch '^/[a-z][a-z0-9]*(?::[^"\s/]+)?$' -or
+            $option -match '^/(v|shadow|control|noConsentPrompt|edit)(:|$)') {
+            throw 'Use -ComputerName or -RdpFile for the destination and -MstscArgument for options such as /f or /multimon.'
+        }
+    }
     $rdpPath = [string] $Target.RdpFile
-    if ($Target.TargetUser) {
-        $rewrite = -not $rdpPath
-        if ($rdpPath) {
-            $info = Read-RdpFile -Path $rdpPath
-            $rewrite = ($info.UserName -ne $Target.TargetUser)
-        }
-        if ($rewrite) {
-            $templateLines = @()
-            if ($rdpPath) { $templateLines = @(Get-Content -LiteralPath $rdpPath -ErrorAction Stop) }
-            else {
-                $documents = [Environment]::GetFolderPath('MyDocuments')
-                if ($documents) {
-                    $template = Join-Path $documents 'Default.rdp'
-                    if (Test-Path -LiteralPath $template -PathType Leaf) { $templateLines = @(Get-Content -LiteralPath $template -ErrorAction Stop) }
-                }
-            }
-            $account = [string] $Target.TargetUser
-            if ($account -notmatch '[\\@]') {
-                $hostName = [string] $Target.QueryHost
-                if (Test-IsLocalName -Name $hostName) { $hostName = [Environment]::MachineName }
-                $account = '{0}\{1}' -f (Get-NetbiosGuess -ComputerName $hostName), $account
-            }
-            $request = [pscustomobject]@{ Host = $Target.Name; Account = $account }
-            $lines = @(Get-RdpConnectionLines -Request $request -TemplateLines $templateLines)
-            $folder = Join-Path ([System.IO.Path]::GetTempPath()) 'SharedRdp'
-            if (-not (Test-Path -LiteralPath $folder)) { $null = New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop }
-            # mstsc reads asynchronously and can outlive this command. Keep a
-            # unique settings file in the temporary folder; it has no password.
-            $rdpPath = Join-Path $folder ('{0}.rdp' -f [guid]::NewGuid().ToString('N'))
-            Set-Content -LiteralPath $rdpPath -Value $lines -Encoding Unicode -ErrorAction Stop
-        }
+    $rewrite = [bool] $Target.TargetUser
+    if ($rdpPath) {
+        # A template can change while a prompt is open. Only use it directly
+        # if it still names the machine and account that were checked.
+        $info = Read-RdpFile -Path $rdpPath
+        $rewrite = ($info.Address -ne $Target.Name -or $info.UserName -ne $Target.TargetUser)
+    }
+    if ($rewrite) {
+        $request = [pscustomobject]@{ Host = $address; Account = $Target.TargetUser }
+        $rdpPath = New-RdpConnectionFile -Request $request -TemplatePath $rdpPath
     }
     $parts = New-Object System.Collections.Generic.List[string]
     if ($rdpPath) { $parts.Add(('"{0}"' -f $rdpPath)) }
-    if (-not $rdpPath -or $Target.OverrideHost) { $parts.Add(('/v:{0}' -f (Format-MstscHost -Address $Target.Name))) }
+    if (-not $rdpPath -or $Target.OverrideHost) { $parts.Add(('/v:{0}' -f $address)) }
     foreach ($a in @($ExtraArgument)) { if ($a) { $parts.Add([string] $a) } }
     $line = $parts -join ' '
     Write-Host ('Starting Remote Desktop: mstsc {0}' -f $line) -ForegroundColor DarkGray
     Write-CheckLog -Level File -Message ('Starting Remote Desktop: mstsc {0}' -f $line)
-    Start-Process -FilePath 'mstsc.exe' -ArgumentList $line
+    try { Start-Process -FilePath 'mstsc.exe' -ArgumentList $line -ErrorAction Stop }
+    catch {
+        if ($rewrite) { Remove-Item -LiteralPath $rdpPath -Force -ErrorAction SilentlyContinue }
+        throw
+    }
 }
 
 function Start-Shadow {
     param([Parameter(Mandatory = $true)] $Target, [int] $SessionId, [switch] $NoConsentPrompt)
-    $line = '/v:{0} /shadow:{1}' -f (Format-MstscHost -Address $Target.QueryHost), $SessionId
+    $line = '/v:{0} /shadow:{1}' -f (Format-MstscHost -Address $Target.Name), $SessionId
     if ($NoConsentPrompt) { $line += ' /noConsentPrompt' }
     Write-Host ('Opening a view-only window: mstsc {0}' -f $line) -ForegroundColor DarkGray
     Write-CheckLog -Level File -Message ('Opening a view-only window: mstsc {0}' -f $line)
-    Start-Process -FilePath 'mstsc.exe' -ArgumentList $line
+    Start-Process -FilePath 'mstsc.exe' -ArgumentList $line -ErrorAction Stop
 }
 
 function Get-AskMessage {
@@ -1855,6 +1940,10 @@ function Invoke-AskTakeover {
     return 'Unknown'
 }
 
+function Send-AvailabilitySound {
+    try { [Console]::Beep(880, 250) } catch { Write-Verbose 'This console cannot beep.' }
+}
+
 function Wait-UntilFree {
     param([Parameter(Mandatory = $true)] $Target, [Parameter(Mandatory = $true)] [hashtable] $Settings)
     Write-Host ('Watching {0}: checking every {1} s. Press Q to stop.' -f $Target.Name, $Settings.PollSeconds)
@@ -1880,10 +1969,22 @@ function Wait-UntilFree {
             return 'Quit'
         }
         if ($st.Status -eq 'Free' -or $st.Status -eq 'Disconnected') {
-            try { [Console]::Beep(880, 250) } catch { Write-Verbose 'This console cannot beep.' }
+            Send-AvailabilitySound
             $label = (Get-StatusLabel -Status $st.Status).ToLower()
             $answer = Show-Popup -Text ('{0} is {1} ({2}). Connect now?' -f $Target.Name, $label, $st.Detail) -Title 'Shared Remote Desktop'
-            if ($answer -eq 'Yes') { return 'Connect' }
+            if ($answer -eq 'Yes') {
+                # The popup can stay open indefinitely. Its earlier snapshot
+                # is no longer consent to cut off somebody who connected later.
+                $latest = Get-HostStatus -Target $Target -Settings $Settings
+                if ($latest.Status -eq 'Unknown' -and (Test-SignInRejected -Code $latest.ErrorCode)) {
+                    Write-Host ('Stopped watching: {0} does not accept this sign-in; check the account and password before trying again.' -f $Target.Name) -ForegroundColor Yellow
+                    return 'Quit'
+                }
+                if ($latest.Status -eq 'Free' -or $latest.Status -eq 'Disconnected') { return 'Connect' }
+                Write-Host ('{0} changed while the notification was open ({1}); still watching.' -f $Target.Name, (Get-StatusLabel -Status $latest.Status)) -ForegroundColor Yellow
+                $lastStatus = $latest.Status
+                continue
+            }
             return 'Quit'
         }
     }
@@ -1915,6 +2016,17 @@ function Invoke-HostFlow {
             'Ask' {
                 $answer = Invoke-AskTakeover -Target $Target -Result $st -Settings $Settings
                 if ($answer -eq 'Yes') {
+                    $latest = Get-HostStatus -Target $Target -Settings $Settings
+                    if ($latest.Status -eq 'Unknown' -and (Test-SignInRejected -Code $latest.ErrorCode)) {
+                        Write-Host ('Stopped: {0} does not accept this sign-in; check the account and password before trying again.' -f $Target.Name) -ForegroundColor Yellow
+                        return 'Quit'
+                    }
+                    $sameSession = ($null -ne $latest.Session -and $latest.SessionId -eq $st.SessionId -and $latest.User -eq $st.User)
+                    if ($sameSession -and $null -ne $st.Session.LogonTime -and $latest.Session.LogonTime -ne $st.Session.LogonTime) { $sameSession = $false }
+                    if ($latest.Status -ne 'Free' -and (-not $sameSession -or $latest.Status -notin @('InUse', 'Idle', 'Locked', 'Disconnected'))) {
+                        Write-Host 'The session changed while the request was open; checking it again before connecting.' -ForegroundColor Yellow
+                        continue
+                    }
                     Write-Host 'They said yes. Connecting...' -ForegroundColor Green
                     Start-Rdp -Target $Target -ExtraArgument $Settings.MstscArgument
                     return 'Connected'
@@ -2004,15 +2116,35 @@ function Select-Target {
 function Read-RdpFile {
     param([Parameter(Mandatory = $true)] [string] $Path)
     $info = [pscustomobject]@{ Address = ''; UserName = ''; Gateway = ''; GatewayUsage = -1 }
-    $domain = ''
-    foreach ($line in @(Get-Content -LiteralPath $Path)) {
-        if ($line -match '^\s*full address:s:(.+?)\s*$') { $info.Address = $Matches[1] }
-        elseif ($line -match '^\s*username:s:(.+?)\s*$') { $info.UserName = $Matches[1] }
-        elseif ($line -match '^\s*domain:s:(.+?)\s*$') { $domain = $Matches[1] }
-        elseif ($line -match '^\s*gatewayhostname:s:(.+?)\s*$') { $info.Gateway = $Matches[1] }
-        elseif ($line -match '^\s*gatewayusagemethod:i:(\d+)') { $info.GatewayUsage = [int] $Matches[1] }
+    $values = @{}
+    foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+        if ($line -notmatch '^\s*(full address|username|domain|server port|gatewayhostname|gatewayusagemethod)\s*:([si]):(.*)$') { continue }
+        $key = $Matches[1]
+        $value = $Matches[3].Trim()
+        $integer = $key -in 'server port', 'gatewayusagemethod'
+        if (($Matches[2] -eq 'i') -ne $integer -or ($integer -and $value -notmatch '^[0-9]+$')) {
+            throw ('Invalid {0} setting in the RDP file.' -f $key)
+        }
+        if ($values.ContainsKey($key) -and $values[$key] -ne $value) {
+            throw ('Conflicting {0} settings in the RDP file. Keep just one value.' -f $key)
+        }
+        $values[$key] = $value
     }
+    $info.Address = [string] $values['full address']
+    if ($info.Address -and $values.ContainsKey('server port')) {
+        # A separate port must survive regenerating the file for a new account.
+        # An explicit port in the full address takes precedence.
+        $split = Split-HostPort -Address $info.Address
+        if (-not $split.Port) {
+            $info.Address = '{0}:{1}' -f (Format-MstscHost -Address $info.Address), $values['server port']
+            $null = Split-HostPort -Address $info.Address
+        }
+    }
+    $info.UserName = [string] $values['username']
+    $domain = $values['domain']
     if ($domain -and $info.UserName -and $info.UserName -notmatch '[\\@]') { $info.UserName = '{0}\{1}' -f $domain, $info.UserName }
+    $info.Gateway = [string] $values['gatewayhostname']
+    if ($values.ContainsKey('gatewayusagemethod')) { $info.GatewayUsage = [int] $values['gatewayusagemethod'] }
     return $info
 }
 

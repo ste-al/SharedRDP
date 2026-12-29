@@ -12,7 +12,7 @@
     connect, ask the person in the session to let you take over, watch their
     screen, or get a notification when the machine is free.
 
-    Keep this file next to Connect-SharedRdp.ps1 (version 1.6 or later): every
+    Keep this file next to Connect-SharedRdp.ps1 (version 1.7 or later): every
     check runs through it, in the background, so the window never freezes.
 
     The password is kept in memory until the window closes and is never written
@@ -72,7 +72,7 @@ param(
     [string] $EnginePath
 )
 
-$script:DashboardVersion = '1.3'
+$script:DashboardVersion = '1.4'
 $script:Options = @{
     Host       = $ComputerName
     User       = $UserName
@@ -142,10 +142,10 @@ try {
         Export-ModuleMember -Function *
     }
     $null = $script:Engine | Import-Module -DisableNameChecking -PassThru
-    $needed = @('Get-HostStatus', 'Get-LastClientMap', 'Find-LastClient', 'Get-AskMessage', 'Get-SystemSessionMeaning', 'New-UnknownResult', 'Send-AskMessage', 'Test-SignInRejected', 'Format-MstscHost', 'Get-RdpConnectionLines')
+    $needed = @('Get-HostStatus', 'Get-LastClientMap', 'Find-LastClient', 'Get-AskMessage', 'Get-SystemSessionMeaning', 'New-UnknownResult', 'Send-AskMessage', 'Test-SignInRejected', 'Format-MstscHost', 'Get-RdpConnectionLines', 'New-RdpConnectionFile')
     $missing = @($needed | Where-Object { -not $script:Engine.ExportedFunctions.ContainsKey($_) })
     if ($missing.Count -gt 0) {
-        throw ('this copy is too old for the dashboard (it lacks {0}); use version 1.6 or later' -f ($missing -join ', '))
+        throw ('this copy is too old for the dashboard (it lacks {0}); use version 1.7 or later' -f ($missing -join ', '))
     }
     Initialize-Native
     $script:EngineVersion = & $script:Engine { $script:ScriptVersion }
@@ -642,6 +642,7 @@ $script:AskUser = ''
 $script:Secrets = @{}            # request key -> SecureString, this run only
 $script:SecretRevisions = @{}    # request key -> form revision of its remembered secret
 $script:PasswordRevision = 0      # detects an edit while a background check runs
+$script:FormIdentity = '|'        # binds the visible password to the form identity
 $script:TempRdpFiles = New-Object System.Collections.ArrayList
 $script:ClientMaps = @{}         # request key -> @{ Map; Error; Time }
 $script:Recent = New-Object System.Collections.ArrayList
@@ -649,6 +650,7 @@ $script:SavedSettings = $null    # the JSON last written, so unchanged settings 
 $script:BannerBlock = $null
 $script:BannerContext = $null
 $script:BannerTransient = $false
+$script:BannerOwner = $null
 $script:Completing = $false
 $script:TrayIcon = $null
 $script:AppIcon = $null
@@ -819,6 +821,7 @@ function Show-Banner {
         [string] $ActionText = '',
         [scriptblock] $Action = $null,
         $Context = $null,
+        $Owner = $null,
         [switch] $Transient
     )
     $tint = $script:StatusFill.Disconnected
@@ -846,6 +849,7 @@ function Show-Banner {
         $script:BannerContext = $null
     }
     $script:BannerTransient = [bool] $Transient
+    $script:BannerOwner = $Owner
     $script:ui.Banner.Visibility = [System.Windows.Visibility]::Visible
     Write-UiLog -Text $Text -Kind $logKind
 }
@@ -855,6 +859,7 @@ function Hide-Banner {
     $script:BannerBlock = $null
     $script:BannerContext = $null
     $script:BannerTransient = $false
+    $script:BannerOwner = $null
 }
 
 function Show-Window {
@@ -978,6 +983,18 @@ function Get-FormKey {
     return ('{0}|{1}' -f ([string] $script:ui.HostBox.Text).Trim(), ([string] $script:ui.UserBox.Text).Trim()).ToLowerInvariant()
 }
 
+function Update-FormIdentity {
+    # A password entered for one machine/account must not travel with edits to
+    # either field. Remembered passwords remain isolated by their request key.
+    $key = Get-FormKey
+    if ($script:FormIdentity -ne $key) {
+        $script:FormIdentity = $key
+        $script:ui.PassBox.Clear()
+        Update-Actions
+    }
+    Update-PassHint
+}
+
 function Test-PasswordTyped {
     # SecurePassword hands out a new copy on every read; this one is disposed.
     $copy = $script:ui.PassBox.SecurePassword
@@ -987,6 +1004,7 @@ function Test-PasswordTyped {
 
 function Get-FormRequest {
     # Reads the form into a request; $null (with a hint) if something is missing.
+    Update-FormIdentity
     $hostText = ([string] $script:ui.HostBox.Text).Trim()
     if (-not $hostText) {
         Show-Banner -Text 'Type the machine name or IP address first.' -Kind Warning -Transient
@@ -995,7 +1013,12 @@ function Get-FormRequest {
     }
     $account = ([string] $script:ui.UserBox.Text).Trim()
     $key = Get-FormKey
-    $split = Split-HostPort -Address $hostText
+    try { $split = Split-HostPort -Address $hostText }
+    catch {
+        Show-Banner -Text $_.Exception.Message -Kind Warning -Transient
+        $null = $script:ui.HostBox.Focus()
+        return $null
+    }
     $credential = [System.Management.Automation.PSCredential]::Empty
     $checkingAs = Get-CheckingIdentity -Credential $null
     if ($account) {
@@ -1098,6 +1121,7 @@ function Start-Check {
         else {
             $script:QueuedRequest = $Request
         }
+        Update-Actions
         Update-Footer
         return
     }
@@ -1109,6 +1133,7 @@ function Start-Check {
         param($Output, $Failure, $Context)
         Complete-Check -Output $Output -Failure $Failure -Context $Context
     }
+    Update-Actions
     Update-Footer
 }
 
@@ -1179,7 +1204,9 @@ function Remove-RejectedSecret {
 function Test-AutoRecheck {
     # Whether "Re-check every ..." applies to the machine on screen. Not after it
     # rejected the sign-in: more tries could lock the account out.
-    return ([bool] $script:ui.AutoBox.IsChecked -and $null -ne $script:Current -and -not (Test-SignInRejected -Code $script:Current.Result.ErrorCode))
+    return ([bool] $script:ui.AutoBox.IsChecked -and $null -ne $script:Current -and
+        (Test-RequestCredentialCurrent -Request $script:Current.Request) -and
+        -not (Test-SignInRejected -Code $script:Current.Result.ErrorCode))
 }
 
 function Get-SecondsUntil {
@@ -1474,9 +1501,16 @@ function Show-Result {
     Update-Footer
 }
 
+function Test-SelectionCurrent {
+    # The result panel can still show the last machine while a different one
+    # is being typed or checked. Its buttons must not act on the old machine.
+    return ($null -ne $script:Current -and $script:Current.Request.Key -eq (Get-FormKey) -and
+        ($null -eq $script:CheckTask -or -not $script:CheckTask.Context.Shown))
+}
+
 function Update-Actions {
     $current = $script:Current
-    $hasResult = ($null -ne $current)
+    $hasResult = Test-SelectionCurrent
     $status = 'None'
     $s = $null
     $lookup = $null
@@ -1510,7 +1544,7 @@ function Update-Actions {
     }
     [System.Windows.Automation.AutomationProperties]::SetName($script:ui.ConnectButton, $script:ui.ConnectText.Text)
 
-    $script:ui.AskButton.IsEnabled = ($active -and $null -eq $script:AskTask)
+    $script:ui.AskButton.IsEnabled = ($active -and $null -eq $script:AskTask -and (Test-RequestCredentialCurrent -Request $current.Request))
     if ($null -ne $script:AskTask) { $script:ui.AskButton.ToolTip = 'Waiting for the answer to your request.' }
     elseif ($active) { $script:ui.AskButton.ToolTip = 'Shows a Yes/No box in their session. If they click Yes, Remote Desktop opens for you.' }
     else { $script:ui.AskButton.ToolTip = $noSession }
@@ -1547,7 +1581,7 @@ function Update-Actions {
     }
     elseif ($needsLookup) {
         $script:ui.LookupButton.Visibility = [System.Windows.Visibility]::Visible
-        $script:ui.LookupButton.IsEnabled = $true
+        $script:ui.LookupButton.IsEnabled = Test-RequestCredentialCurrent -Request $current.Request
         if ($null -ne $lookup -and $lookup.Error) { $script:ui.LookupButton.Content = 'Try the event log again' }
         else { $script:ui.LookupButton.Content = 'Look up their last client in the event log' }
     }
@@ -1826,19 +1860,7 @@ function Start-RdpSession {
     $file = $null
     $process = $null
     try {
-        $templateLines = @()
-        $documents = [Environment]::GetFolderPath('MyDocuments')
-        if ($documents) {
-            $template = Join-Path $documents 'Default.rdp'
-            if (Test-Path -LiteralPath $template) { $templateLines = @(Get-Content -LiteralPath $template -ErrorAction Stop) }
-        }
-        $lines = @(Get-RdpConnectionLines -Request $Request -TemplateLines $templateLines)
-        $folder = Join-Path ([System.IO.Path]::GetTempPath()) 'SharedRdp'
-        if (-not (Test-Path -LiteralPath $folder)) { $null = New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop }
-        # mstsc reads this asynchronously. Separate launches must never replace
-        # the account or target in a file another process has yet to read.
-        $file = Join-Path $folder ('{0}.rdp' -f [guid]::NewGuid().ToString('N'))
-        Set-Content -LiteralPath $file -Value $lines -Encoding Unicode -ErrorAction Stop
+        $file = New-RdpConnectionFile -Request $Request
         Write-UiLog -Text ('Starting Remote Desktop: mstsc "{0}"' -f $file)
         $process = Start-Process -FilePath 'mstsc.exe' -ArgumentList ('"{0}"' -f $file) -PassThru -ErrorAction Stop
         $null = $script:TempRdpFiles.Add(@{ Path = $file; Process = $process })
@@ -1864,13 +1886,19 @@ function Remove-CompletedRdpFiles {
     }
 }
 
+function Confirm-RdpConnection {
+    param([string] $Message)
+    $answer = [System.Windows.MessageBox]::Show($script:Window, $Message, 'Connect anyway?', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
+    return ($answer -eq [System.Windows.MessageBoxResult]::Yes)
+}
+
 function Invoke-Connect {
     # Opens Remote Desktop for the machine on screen, or for -Request (from a
     # banner about another one). Asks first when the newest check of that
     # machine says someone would be cut off.
     param($Request = $null)
     if ($null -eq $Request) {
-        if ($null -eq $script:Current) { return }
+        if (-not (Test-SelectionCurrent)) { return }
         $Request = $script:Current.Request
     }
     $status = 'Unknown'
@@ -1893,8 +1921,11 @@ function Invoke-Connect {
             'Connecting' { $what = 'is signing in right now' }
         }
         $message = "{0} {1} on {2}.`n`nConnecting now disconnects them without warning; their apps keep running.`n`nConnect anyway?" -f $who, $what, $Request.Host
-        $answer = [System.Windows.MessageBox]::Show($script:Window, $message, 'Connect anyway?', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
-        if ($answer -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        if (-not (Confirm-RdpConnection -Message $message)) { return }
+    }
+    elseif ($status -eq 'Unknown') {
+        $message = "The session status of {0} is unknown. Connecting may disconnect someone without warning; their apps keep running. Connect anyway?" -f $Request.Host
+        if (-not (Confirm-RdpConnection -Message $message)) { return }
     }
     Start-RdpSession -Request $Request
 }
@@ -1902,11 +1933,11 @@ function Invoke-Connect {
 function Invoke-Watch {
     $current = $script:Current
     if ($null -eq $current -or $null -eq $current.Result.Session) { return }
-    $arguments = '/v:{0} /shadow:{1}' -f (Format-MstscHost -Address $current.Request.QueryHost), $current.Result.Session.SessionId
+    $arguments = '/v:{0} /shadow:{1}' -f (Format-MstscHost -Address $current.Request.Host), $current.Result.Session.SessionId
     if ($current.Request.Account) { $arguments += ' /prompt' }
     Write-UiLog -Text ('Starting a view-only window: mstsc {0}' -f $arguments)
     try {
-        Start-Process -FilePath 'mstsc.exe' -ArgumentList $arguments
+        Start-Process -FilePath 'mstsc.exe' -ArgumentList $arguments -ErrorAction Stop
         Show-Banner -Text 'Opened a view-only window. Watching needs administrator rights on that machine, and by default the other person is asked first.' -Kind Info -Transient
     }
     catch {
@@ -1917,6 +1948,10 @@ function Invoke-Watch {
 function Invoke-Ask {
     $current = $script:Current
     if ($null -eq $current -or $null -eq $current.Result.Session -or $null -ne $script:AskTask) { return }
+    if (-not (Test-RequestCredentialCurrent -Request $current.Request)) {
+        Show-Banner -Text ('Check {0} again with the current password before asking to take over.' -f $current.Request.Host) -Kind Warning
+        return
+    }
     $s = $current.Result.Session
     $ask = Get-AskMessage -TimeoutSeconds $script:Options.AskTimeout
     $script:AskDeadline = (Get-Date).AddSeconds($script:Options.AskTimeout)
@@ -1925,20 +1960,21 @@ function Invoke-Ask {
         JobHost = $current.Request.QueryHost; JobSessionId = [int] $s.SessionId; JobTitle = $ask.Title
         JobMessage = $ask.Message; JobTimeout = $script:Options.AskTimeout; JobCredential = $current.Request.Credential
     }
-    $context = @{ Request = $current.Request; User = $s.User; Status = [string] $current.Result.Status }
+    $context = @{ Request = $current.Request; User = $s.User; SessionId = $s.SessionId; LogonTime = $s.LogonTime; Status = [string] $current.Result.Status }
     $script:AskTask = Start-Background -Name ('Asking {0} on {1}' -f $s.User, $current.Request.Host) -Script $script:AskJobScript -Arguments $arguments -Context $context -OnDone {
         param($Output, $Failure, $Context)
         Complete-Ask -Output $Output -Failure $Failure -Context $Context
     }
     $text = 'Asked {0} to let you take over.' -f $s.User
     if ($current.Result.Status -eq 'Locked') { $text += ' Their screen is locked, so they may not see it until they are back.' }
-    Show-Banner -Text $text -Kind Info
+    Show-Banner -Text $text -Kind Info -Owner $context
     Update-AskBanner
     Update-Actions
 }
 
 function Update-AskBanner {
     if ($null -eq $script:AskTask) { return }
+    if (-not [object]::ReferenceEquals($script:BannerOwner, $script:AskTask.Context)) { return }
     $left = [int] [Math]::Max(0, [Math]::Ceiling(($script:AskDeadline - (Get-Date)).TotalSeconds))
     $script:ui.BannerText.Text = 'Asked {0} to let you take over. Waiting for an answer, {1} s left.' -f $script:AskUser, $left
 }
@@ -1950,19 +1986,36 @@ function Complete-Ask {
     if ($null -ne $Output -and $Output.Ok) {
         switch ([int] $Output.Value) {
             6 {
-                Show-Banner -Text ('{0} said yes. Opening Remote Desktop.' -f $Context.User) -Kind Good -Transient
+                $current = $script:Current
+                # Windows can reuse a session ID even for a new sign-in by the
+                # same account. Do not apply a reply to that newer session.
+                $sameSession = (Test-SelectionCurrent) -and $current.Request.Key -eq $Context.Request.Key -and
+                    (Test-SameRequestCredential -First $current.Request -Second $Context.Request) -and
+                    $null -ne $current.Result.Session -and $current.Result.Session.SessionId -eq $Context.SessionId -and
+                    $current.Result.Session.LogonTime -eq $Context.LogonTime -and
+                    ($current.Result.Status -ne 'Busy' -or $Context.Status -eq 'Busy') -and
+                    $current.Result.Session.User -eq $Context.User -and
+                    (Test-RequestCredentialCurrent -Request $Context.Request)
+                if (-not $sameSession) {
+                    Show-Banner -Text ('{0} on {1} said yes. The check or selection has changed. Connect to {1}?' -f $Context.User, $Context.Request.Host) -Kind Good -ActionText 'Connect' -Context $Context.Request -Action {
+                        param($Request)
+                        Invoke-Connect -Request $Request
+                    }
+                    return
+                }
+                Show-Banner -Text ('{0} on {1} said yes. Opening Remote Desktop.' -f $Context.User, $Context.Request.Host) -Kind Good -Transient
                 Start-RdpSession -Request $Context.Request
                 return
             }
             7 {
-                Show-Banner -Text ('{0} wants to keep working.' -f $Context.User) -Kind Warning -ActionText "Tell me when it's free" -Context $Context.Request -Action {
+                Show-Banner -Text ('{0} on {1} wants to keep working.' -f $Context.User, $Context.Request.Host) -Kind Warning -ActionText "Tell me when it's free" -Context $Context.Request -Action {
                     param($Request)
                     Start-Watch -Request $Request
                 }
                 return
             }
             32000 {
-                Show-Banner -Text ('No answer from {0} within {1} s.' -f $Context.User, $script:Options.AskTimeout) -Kind Warning -ActionText ('Connect anyway' + $script:Ellipsis) -Context $Context.Request -Action {
+                Show-Banner -Text ('No answer from {0} on {1} within {2} s.' -f $Context.User, $Context.Request.Host, $script:Options.AskTimeout) -Kind Warning -ActionText ('Connect anyway' + $script:Ellipsis) -Context $Context.Request -Action {
                     param($Request)
                     Invoke-Connect -Request $Request
                 }
@@ -1977,16 +2030,20 @@ function Complete-Ask {
     Show-Banner -Text ("Couldn't ask: {0}" -f $text) -Kind Error
 }
 
+function Test-RequestCredentialCurrent {
+    param($Request)
+    if ($null -eq $Request) { return $false }
+    if (-not $Request.Account) { return $true }
+    return ($script:Secrets.ContainsKey($Request.Key) -and
+        [object]::ReferenceEquals($script:Secrets[$Request.Key], $Request.Credential.Password))
+}
+
 function Start-Watch {
     # "Tell me when it's free": checks the machine every RefreshSeconds on its own
     # schedule, also while other machines are checked, until it is free.
     param($Request)
     if ($null -eq $Request) { return }
-    $staleCredential = $Request.Account -and (
-        -not $script:Secrets.ContainsKey($Request.Key) -or
-        -not [object]::ReferenceEquals($script:Secrets[$Request.Key], $Request.Credential.Password)
-    )
-    if ($staleCredential -or (Test-SignInRejected -Code $script:Latest[$Request.Key].ErrorCode)) {
+    if (-not (Test-RequestCredentialCurrent -Request $Request) -or (Test-SignInRejected -Code $script:Latest[$Request.Key].ErrorCode)) {
         Show-Banner -Text ('Check {0} again with the corrected password before watching it.' -f $Request.Host) -Kind Warning
         return
     }
@@ -2079,6 +2136,10 @@ function Get-LookupFailureText {
 function Invoke-Lookup {
     $current = $script:Current
     if ($null -eq $current -or $null -ne $script:LookupTask) { return }
+    if (-not (Test-RequestCredentialCurrent -Request $current.Request)) {
+        Show-Banner -Text ('Check {0} again with the current password before reading its event log.' -f $current.Request.Host) -Kind Warning
+        return
+    }
     $arguments = @{ JobHost = $current.Request.QueryHost; JobCredential = $current.Request.Credential }
     $script:LookupTask = Start-Background -Name ('Reading the session event log of {0}' -f $current.Request.Host) -Script $script:LookupJobScript -Arguments $arguments -Context $current.Request -OnDone {
         param($Output, $Failure, $Context)
@@ -2090,11 +2151,16 @@ function Invoke-Lookup {
 function Complete-Lookup {
     param($Output, $Failure, $Request)
     $script:LookupTask = $null
+    if (-not (Test-RequestCredentialCurrent -Request $Request)) {
+        Write-UiLog -Text ('Ignored the event log result for {0}: its checking credential was replaced or forgotten.' -f $Request.Host)
+        Update-Actions
+        return
+    }
     $entry = @{ Map = $null; Error = ''; Time = Get-Date }
     if ($null -ne $Output -and $Output.Ok) { $entry.Map = $Output.Value }
     else { $entry.Error = Get-LookupFailureText -Failure $Failure }
     $script:ClientMaps[$Request.Key] = $entry
-    if ($entry.Error) {
+    if ($entry.Error -and $null -ne $script:Current -and $script:Current.Request.Key -eq $Request.Key) {
         Show-Banner -Text ("Couldn't read the event log of {0}: {1}" -f $Request.Host, $entry.Error) -Kind Warning
     }
     if ($null -ne $script:Current -and $script:Current.Request.Key -eq $Request.Key) { Show-Result }
@@ -2147,8 +2213,8 @@ $script:ui.FactsGrid.Add_SizeChanged({
         if ($script:ui.FactsGrid.Columns -ne $columns) { $script:ui.FactsGrid.Columns = $columns }
     }
 })
-$script:ui.HostBox.Add_TextChanged({ Invoke-Safely { Update-PassHint } })
-$script:ui.UserBox.Add_TextChanged({ Invoke-Safely { Update-PassHint } })
+$script:ui.HostBox.Add_TextChanged({ Invoke-Safely { Update-FormIdentity } })
+$script:ui.UserBox.Add_TextChanged({ Invoke-Safely { Update-FormIdentity } })
 $script:ui.PassBox.Add_PasswordChanged({ Invoke-Safely { $script:PasswordRevision++; Update-PassHint } })
 # Clicks on recent machines are wired per entry in Show-RecentList. Enter or
 # Space checks the entry that has the keyboard focus; it is marked handled so
@@ -2249,7 +2315,10 @@ $script:Clock.Add_Tick({
         if ($null -eq $script:CheckTask) {
             $now = Get-Date
             if ($null -ne $script:Watch -and $now -ge $script:Watch.NextAt) {
-                Start-Check -Request $script:Watch.Request -Background
+                if (Test-RequestCredentialCurrent -Request $script:Watch.Request) {
+                    Start-Check -Request $script:Watch.Request -Background
+                }
+                else { Stop-Watch }
             }
             elseif ((Test-AutoRecheck) -and $now -ge $script:NextCheckAt) {
                 Start-Check -Request $script:Current.Request -Background

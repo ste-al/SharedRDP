@@ -5,7 +5,7 @@
     credentials on the machine, or starting Remote Desktop.
 #>
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Test doubles accept the real functions parameters at UI and dispatch boundaries.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'The two scoped Start-Process test doubles prevent real Remote Desktop windows from opening.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Scoped Start-Process test doubles prevent real Remote Desktop windows from opening.')]
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
@@ -27,10 +27,16 @@ function Import-SelectedFunction {
 }
 
 Import-SelectedFunction -Path (Join-Path $root 'SharedRdp-Dashboard.ps1') -Names @(
-    'Get-FormKey', 'Get-FormRequest', 'Test-SameRequestCredential', 'Start-Check',
-    'Complete-Check', 'Remove-RejectedSecret', 'Start-Watch', 'Start-RdpSession', 'Remove-CompletedRdpFiles'
+    'Get-FormKey', 'Update-FormIdentity', 'Get-FormRequest', 'Test-SameRequestCredential', 'Start-Check',
+    'Complete-Check', 'Remove-RejectedSecret', 'Start-Watch', 'Start-RdpSession', 'Remove-CompletedRdpFiles',
+    'Test-RequestCredentialCurrent', 'Test-SelectionCurrent', 'Test-AutoRecheck',
+    'Invoke-Connect', 'Invoke-Watch', 'Invoke-Ask', 'Complete-Ask', 'Update-AskBanner',
+    'Invoke-Lookup', 'Complete-Lookup', 'Get-LookupFailureText'
 )
-Import-SelectedFunction -Path (Join-Path $root 'Connect-SharedRdp.ps1') -Names @('Format-MstscHost', 'Test-SignInRejected', 'Get-RdpConnectionLines')
+Import-SelectedFunction -Path (Join-Path $root 'Connect-SharedRdp.ps1') -Names @(
+    'Split-HostPort', 'Format-MstscHost', 'Test-SignInRejected', 'Get-RdpConnectionLines', 'New-RdpConnectionFile',
+    'Test-IsLocalName', 'Get-NetbiosGuess'
+)
 
 function Assert-True {
     param([bool] $Condition, [string] $Message)
@@ -56,23 +62,51 @@ function New-Request {
 }
 function Reset-State {
     $script:Latest = @{}
+    $script:Current = $null
+    $script:ClientMaps = @{}
     $script:Watch = $null
     $script:CheckTask = $null
+    $script:AskTask = $null
+    $script:LookupTask = $null
     $script:QueuedRequest = $null
     $script:Secrets = @{}
     $script:SecretRevisions = @{}
     $script:PasswordRevision = 1
+    $script:FormIdentity = 'lab-07|tester'
     $script:Options = @{ Refresh = 30; Idle = 5; Busy = @(); AskTimeout = 60 }
     $script:StartedChecks = 0
     $script:BannerText = ''
+    $script:BannerOwner = $null
+    $script:BannerBlock = $null
+    $script:BannerContext = $null
+    $script:ConfirmAnswer = $false
+    $script:ConfirmMessages = New-Object System.Collections.Generic.List[string]
+    $script:TypedPassword = 'x'
     $passBox = [pscustomobject]@{ ClearCount = 0 }
-    $passBox | Add-Member -MemberType ScriptMethod -Name Clear -Value { $this.ClearCount++ }
-    $script:ui = @{ HostBox = @{ Text = 'LAB-07' }; UserBox = @{ Text = 'tester' }; PassBox = $passBox }
+    $passBox | Add-Member -MemberType ScriptMethod -Name Clear -Value {
+        $this.ClearCount++
+        $script:TypedPassword = ''
+        $script:PasswordRevision++
+    }
+    $passBox | Add-Member -MemberType ScriptMethod -Name Focus -Value { return $true }
+    $passBox | Add-Member -MemberType ScriptProperty -Name SecurePassword -Value {
+        $copy = New-Object System.Security.SecureString
+        foreach ($letter in $script:TypedPassword.ToCharArray()) { $copy.AppendChar($letter) }
+        return $copy
+    }
+    $hostBox = [pscustomobject]@{ Text = 'LAB-07' }
+    $hostBox | Add-Member -MemberType ScriptMethod -Name Focus -Value { return $true }
+    $script:ui = @{ HostBox = $hostBox; UserBox = @{ Text = 'tester' }; PassBox = $passBox; BannerText = @{ Text = '' } }
 }
 # The tested functions are real; their UI and work dispatch boundaries are inert.
+function Get-DefaultRdpPath { return $null }
 function Show-Banner {
-    param([string] $Text, [string] $Kind, [switch] $Transient, [string] $ActionText, [scriptblock] $Action, $Context)
+    param([string] $Text, [string] $Kind, [switch] $Transient, [string] $ActionText, [scriptblock] $Action, $Context, $Owner)
     $script:BannerText = $Text
+    $script:ui.BannerText.Text = $Text
+    $script:BannerBlock = $Action
+    $script:BannerContext = $Context
+    $script:BannerOwner = $Owner
 }
 function Set-Busy { param([bool] $On, [string] $HostName) }
 function Show-Result { }
@@ -84,7 +118,11 @@ function Write-UiLog { param([string] $Text) }
 function Test-WatchCondition { param($Request, $Result) }
 function Get-CheckingIdentity { param([System.Management.Automation.PSCredential] $Credential) return 'test' }
 function ConvertTo-TargetCredential { param([System.Management.Automation.PSCredential] $Credential, [string] $ComputerName) return $Credential }
-function Split-HostPort { param([string] $Address) return [pscustomobject]@{ Host = $Address; Port = $null } }
+function Confirm-RdpConnection {
+    param([string] $Message)
+    $script:ConfirmMessages.Add($Message)
+    return $script:ConfirmAnswer
+}
 function Start-Background {
     param([string] $Name, [string] $Script, [hashtable] $Arguments, [scriptblock] $OnDone, $Context)
     $script:StartedChecks++
@@ -94,11 +132,6 @@ function Start-Background {
 Write-Host 'Dashboard regression checks (no UI or network)'
 Test-Case 'repeated reads of an unchanged form reuse one remembered password' {
     Reset-State
-    $script:ui.PassBox | Add-Member -MemberType ScriptProperty -Name SecurePassword -Value {
-        $copy = New-Object System.Security.SecureString
-        $copy.AppendChar('x')
-        return $copy
-    }
     $first = Get-FormRequest
     $second = Get-FormRequest
     Assert-True ([object]::ReferenceEquals($first.Credential.Password, $second.Credential.Password)) 'An unchanged form created another password snapshot.'
@@ -160,6 +193,159 @@ Test-Case 'a later success does not let an old banner reuse an obsolete password
     Start-Watch -Request $new
     Assert-True ([object]::ReferenceEquals($script:Watch.Request, $new)) 'The current remembered password could not be watched.'
 }
+Test-Case 'changing machine or account cannot reuse the visible password for another identity' {
+    foreach ($field in @('HostBox', 'UserBox')) {
+        Reset-State
+        $original = Get-FormRequest
+        $script:ui[$field].Text = 'another'
+        $request = Get-FormRequest
+        Assert-True ($null -eq $request) ('Changing {0} reused the old password.' -f $field)
+        Assert-True ($script:TypedPassword -eq '') 'The visible password was not cleared.'
+        Assert-True ([object]::ReferenceEquals($script:Secrets[$original.Key], $original.Credential.Password)) 'The original identity lost its remembered password.'
+        $script:ui.HostBox.Text = 'LAB-07'
+        $script:ui.UserBox.Text = 'tester'
+        $restored = Get-FormRequest
+        Assert-True ([object]::ReferenceEquals($restored.Credential.Password, $original.Credential.Password)) 'Returning to an identity did not reuse its own remembered password.'
+    }
+}
+Test-Case 'invalid machine syntax is reported before a request is built' {
+    Reset-State
+    $script:ui.HostBox.Text = 'LAB-07:0'
+    $request = Get-FormRequest
+    Assert-True ($null -eq $request) 'An invalid RDP port was accepted.'
+    Assert-True ([bool] $script:BannerText) 'The invalid machine did not get an explanation.'
+}
+Test-Case 'the result panel cannot launch a previous machine while editing or checking' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:Current = @{ Request = $request; Result = @{ Status = 'Free' } }
+    $script:Latest[$request.Key] = $script:Current.Result
+    $script:StartedSessions = 0
+    function Start-RdpSession { param($Request) $script:StartedSessions++ }
+    $script:ui.HostBox.Text = 'LAB-08'
+    Invoke-Connect
+    $script:ui.HostBox.Text = 'LAB-07'
+    $script:CheckTask = @{ Context = @{ Request = $request; Shown = $true } }
+    Invoke-Connect
+    Assert-True ($script:StartedSessions -eq 0) 'A previous result launched during an edit or a check.'
+    $script:CheckTask = $null
+    Invoke-Connect
+    Assert-True ($script:StartedSessions -eq 1) 'The selected result could not launch.'
+}
+Test-Case 'auto refresh cannot resend a password replaced while another check ran' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:Current = @{ Request = $request; Result = @{ ErrorCode = 0 } }
+    $script:ui.AutoBox = @{ IsChecked = $true }
+    $script:Secrets[$request.Key] = $request.Credential.Password
+    Assert-True (Test-AutoRecheck) 'A current password could not be used.'
+    $script:Secrets[$request.Key] = (New-Request -Revision 2).Credential.Password
+    Assert-True (-not (Test-AutoRecheck)) 'A superseded password could be retried.'
+}
+Test-Case 'unknown status requires confirmation, including a stale notification link' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:StartedSessions = 0
+    function Start-RdpSession { param($Request) $script:StartedSessions++ }
+    Invoke-Connect -Request $request
+    Assert-True ($script:StartedSessions -eq 0 -and $script:ConfirmMessages.Count -eq 1) 'A machine with no check result connected without confirmation.'
+    $script:Latest[$request.Key] = [pscustomobject]@{ Status = 'Unknown'; Session = $null }
+    Invoke-Connect -Request $request
+    Assert-True ($script:StartedSessions -eq 0 -and $script:ConfirmMessages.Count -eq 2) 'An obsolete free notification bypassed the newest unknown status.'
+    $script:ConfirmAnswer = $true
+    Invoke-Connect -Request $request
+    Assert-True ($script:StartedSessions -eq 1) 'An explicitly confirmed unknown connection did not start.'
+}
+Test-Case 'a takeover countdown cannot replace a newer notification banner' {
+    Reset-State
+    $context = @{ Request = New-Request -Revision 1 }
+    $script:AskTask = @{ Context = $context }
+    $script:AskDeadline = (Get-Date).AddSeconds(30)
+    $script:AskUser = 'tester'
+    $script:BannerOwner = $context
+    Update-AskBanner
+    Assert-True ($script:ui.BannerText.Text -like 'Asked tester*') 'The owning takeover countdown was not updated.'
+    $notification = { 'notification action' }
+    Show-Banner -Text 'LAB-08 is free.' -Kind Good -ActionText 'Connect' -Action $notification
+    Update-AskBanner
+    Assert-True ($script:ui.BannerText.Text -eq 'LAB-08 is free.') 'The countdown overwrote a newer banner.'
+    Assert-True ([object]::ReferenceEquals($script:BannerBlock, $notification)) 'The newer notification action changed.'
+}
+Test-Case 'a delayed takeover approval cannot open a machine after another was selected' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:Secrets[$request.Key] = $request.Credential.Password
+    $script:Current = @{ Request = (New-Request -Revision 1 -Machine 'LAB-08'); Result = @{ Session = @{ SessionId = 3; User = 'tester' } } }
+    $script:StartedSessions = 0
+    function Start-RdpSession { param($Request) $script:StartedSessions++ }
+    $context = @{ Request = $request; SessionId = 3; User = 'tester' }
+    Complete-Ask -Output ([pscustomobject]@{ Ok = $true; Value = 6 }) -Context $context
+    Assert-True ($script:StartedSessions -eq 0) 'The delayed approval opened the old machine automatically.'
+    Assert-True ($script:BannerText -like '*LAB-07*' -and [object]::ReferenceEquals($script:BannerContext, $request)) 'The follow-up action lost its original target.'
+    & $script:BannerBlock $script:BannerContext
+    Assert-True ($script:StartedSessions -eq 0 -and $script:ConfirmMessages.Count -eq 1) 'The follow-up action bypassed unknown-status confirmation.'
+}
+Test-Case 'a reused session ID or newly busy session requires a fresh decision' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:Secrets[$request.Key] = $request.Credential.Password
+    $time = Get-Date
+    $session = @{ SessionId = 3; User = 'tester'; LogonTime = $time.AddSeconds(5) }
+    $script:Current = @{ Request = $request; Result = @{ Status = 'InUse'; Session = $session } }
+    $context = @{ Request = $request; SessionId = 3; User = 'tester'; LogonTime = $time; Status = 'InUse' }
+    $script:StartedSessions = 0
+    function Start-RdpSession { param($Request) $script:StartedSessions++ }
+    Complete-Ask -Output ([pscustomobject]@{ Ok = $true; Value = 6 }) -Context $context
+    Assert-True ($script:StartedSessions -eq 0) 'A new sign-in inherited the earlier approval.'
+    $session.LogonTime = $time
+    $script:Current.Result.Status = 'Busy'
+    Complete-Ask -Output ([pscustomobject]@{ Ok = $true; Value = 6 }) -Context $context
+    Assert-True ($script:StartedSessions -eq 0) 'The approval bypassed a new busy process.'
+}
+Test-Case 'a takeover approval for the unchanged session still opens its machine' {
+    Reset-State
+    $request = New-Request -Revision 1
+    $script:Secrets[$request.Key] = $request.Credential.Password
+    $script:Current = @{ Request = $request; Result = @{ Session = @{ SessionId = 3; User = 'tester' } } }
+    $script:StartedSessions = 0
+    function Start-RdpSession { param($Request) $script:StartedSessions++ }
+    Complete-Ask -Output ([pscustomobject]@{ Ok = $true; Value = 6 }) -Context @{ Request = $request; SessionId = 3; User = 'tester' }
+    Assert-True ($script:StartedSessions -eq 1) 'The current session approval no longer opens Remote Desktop.'
+}
+Test-Case 'a lookup finishing after its password was replaced cannot overwrite newer client data' {
+    Reset-State
+    $old = New-Request -Revision 1
+    $new = New-Request -Revision 2
+    $script:Secrets[$new.Key] = $new.Credential.Password
+    $entry = @{ Map = @{ 3 = 'new result' }; Error = '' }
+    $script:ClientMaps[$new.Key] = $entry
+    Complete-Lookup -Output ([pscustomobject]@{ Ok = $true; Value = @{ 3 = 'obsolete result' } }) -Request $old
+    Assert-True ([object]::ReferenceEquals($script:ClientMaps[$new.Key], $entry)) 'An obsolete lookup replaced the current client map.'
+    Assert-True ($script:BannerText -eq '') 'An obsolete lookup replaced the current banner.'
+}
+Test-Case 'ask and lookup actions cannot retry a superseded credential' {
+    Reset-State
+    $old = New-Request -Revision 1
+    $new = New-Request -Revision 2
+    $script:Secrets[$new.Key] = $new.Credential.Password
+    $script:Current = @{ Request = $old; Result = @{ Session = @{ SessionId = 3; User = 'tester' } } }
+    Invoke-Ask
+    Invoke-Lookup
+    Assert-True ($script:StartedChecks -eq 0) 'An action dispatched a superseded password.'
+}
+Test-Case 'view-only launch preserves a custom Remote Desktop port' {
+    Reset-State
+    $request = New-Request -Revision 1 -Machine 'LAB-07:3390'
+    $request.QueryHost = 'LAB-07'
+    $script:Current = @{ Request = $request; Result = @{ Session = @{ SessionId = 3 } } }
+    $script:ShadowArguments = ''
+    function Start-Process {
+        param([string] $FilePath, [string] $ArgumentList, [string] $ErrorAction)
+        $script:ShadowArguments = $ArgumentList
+    }
+    Invoke-Watch
+    Assert-True ($script:ShadowArguments -like '/v:LAB-07:3390 /shadow:3*') 'The view-only client lost the custom RDP port.'
+}
 Test-Case 'RDP preferences retain display settings and remove saved credentials and target identity' {
     $request = [pscustomobject]@{ Host = '2001:db8::7'; Account = 'LAB-07\tester' }
     $lines = @(Get-RdpConnectionLines -Request $request -TemplateLines @(
@@ -199,8 +385,8 @@ Test-Case 'separate launches get separate connection files' {
         Start-RdpSession -Request ([pscustomobject]@{ Host = 'LAB-07'; Account = 'second' })
         Assert-True ($script:LaunchedFiles.Count -eq 2) ('Expected two launches; {0}' -f $script:BannerText)
         Assert-True ($script:LaunchedFiles[0] -ne $script:LaunchedFiles[1]) 'Two launches overwrite one connection file.'
-        Assert-True ((Get-Content -LiteralPath $script:LaunchedFiles[0]) -contains 'username:s:first') 'The first connection account was overwritten.'
-        Assert-True ((Get-Content -LiteralPath $script:LaunchedFiles[1]) -contains 'username:s:second') 'The second connection account is missing.'
+        Assert-True ((Get-Content -LiteralPath $script:LaunchedFiles[0]) -contains 'username:s:LAB-07\first') 'The first connection account was overwritten.'
+        Assert-True ((Get-Content -LiteralPath $script:LaunchedFiles[1]) -contains 'username:s:LAB-07\second') 'The second connection account is missing.'
         Remove-CompletedRdpFiles
         Assert-True (Test-Path -LiteralPath $script:LaunchedFiles[0]) 'An active client lost its connection file.'
         $script:TempRdpFiles[0].Process.HasExited = $true
